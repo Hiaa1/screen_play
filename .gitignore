@@ -1,0 +1,19 @@
+# Python virtualenv & caches
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Generated preview images & backups
+*.png
+*.jpg
+*.jpeg
+stock_*.bin
+
+# Upstream clone & large cross-compiler toolchains (re-downloadable from atc1441/ATC_TLSR_Paper)
+third_party/
+firmware/out/
+firmware/tc32_linux/
+firmware/tc32_windows/
+firmware/*.dll
+firmware/makeit.exe

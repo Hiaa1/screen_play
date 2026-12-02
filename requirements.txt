@@ -1,0 +1,9 @@
+# Core BLE 7.5" e-ink writer dependencies (required)
+bleak>=2.0.0
+pillow>=10.0.0
+
+# Optional: lunar calendar support (used by examples/render_calendar.py and personal_agent C2 dashboard)
+lunardate>=0.2.0
+
+# Optional: USB-TTL firmware flashing (tools/tlsr_tx_flash.py & tools/TLSR825xComFlasher.py)
+# pyserial>=3.5
