@@ -19,6 +19,7 @@ from epd_ble import (  # noqa: E402
     build_demo_image,
     chunk_rle_packets,
     matches_target,
+    merge_device_info,
     packbits_decode,
     packbits_encode_tokens,
     parse_181a_telemetry,
@@ -120,6 +121,38 @@ class TestEpdBle(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             select_device([d1, d2], "DEADBEEF")
+
+    def test_merge_device_info_preserves_telemetry_across_split_packets(self):
+        # Packet 1: scan response with name only (no 181A telemetry)
+        p1 = EpdDeviceInfo(
+            name="ESL",
+            address="00000000-1111-2222-3333-444444444444",
+            mac="",
+            rssi=-52,
+            battery_pct=None,
+            battery_mv=None,
+        )
+        # Packet 2: advertising data with 181A MAC + battery (no local name)
+        p2 = EpdDeviceInfo(
+            name="",
+            address="00000000-1111-2222-3333-444444444444",
+            mac="A4:C1:38:11:22:33",
+            rssi=-48,
+            battery_pct=85,
+            battery_mv=2966,
+        )
+        merged = merge_device_info(p1, p2)
+        self.assertEqual(merged.name, "ESL")
+        self.assertEqual(merged.mac, "A4:C1:38:11:22:33")
+        self.assertEqual(merged.battery_pct, 85)
+        self.assertEqual(merged.battery_mv, 2966)
+        self.assertEqual(merged.rssi, -48)
+
+        # Packet 3: later scan response without telemetry must NOT wipe battery
+        merged2 = merge_device_info(merged, p1)
+        self.assertEqual(merged2.mac, "A4:C1:38:11:22:33")
+        self.assertEqual(merged2.battery_pct, 85)
+        self.assertEqual(merged2.battery_mv, 2966)
 
     def test_demo_image_and_prepare_resize(self):
         demo = build_demo_image(label="DESK-1")

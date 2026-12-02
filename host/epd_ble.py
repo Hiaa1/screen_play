@@ -31,6 +31,7 @@ RED = (210, 30, 30)
 
 EPD_CHAR_UUID = "4b646063-6264-f3a7-8941-e65356ea82fe"
 ENV_SVC_UUID = "0000181a-0000-1000-8000-00805f9b34fb"
+BAT_LEVEL_CHAR_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
 
 CMD_BEGIN_FRAME = 0x30
 CMD_WRITE_RLE = 0x31
@@ -415,19 +416,34 @@ def prepare_image(
     return img
 
 
-async def _scan_raw(timeout: float = 6.0):
+def merge_device_info(prev: Optional[EpdDeviceInfo], new: EpdDeviceInfo) -> EpdDeviceInfo:
+    """Merge multiple BLE advertisement / scan-response packets for the same OS address."""
+    if prev is None:
+        return new
+    return EpdDeviceInfo(
+        name=new.name or prev.name,
+        address=new.address or prev.address,
+        mac=new.mac or prev.mac,
+        rssi=new.rssi if new.rssi is not None else prev.rssi,
+        battery_pct=new.battery_pct if new.battery_pct is not None else prev.battery_pct,
+        battery_mv=new.battery_mv if new.battery_mv is not None else prev.battery_mv,
+    )
+
+
+async def _scan_raw(timeout: float = 6.0) -> List[Tuple[EpdDeviceInfo, Any]]:
+    """Scan for nearby 7.5" EPD screens, merging split adv / scan-response packets."""
     from bleak import BleakScanner
 
-    devs = await BleakScanner.discover(timeout=timeout, return_adv=True)
-    results: List[Tuple[EpdDeviceInfo, Any]] = []
-    for _, (dev, ad) in devs.items():
+    seen: dict[str, Tuple[EpdDeviceInfo, Any]] = {}
+
+    def on_detect(dev, ad) -> None:
         name = dev.name or ad.local_name or ""
         sd = ad.service_data or {}
         if not is_supported_epd_adv(name, sd):
-            continue
+            return
         raw = sd.get(ENV_SVC_UUID) or b""
         mac, bat_pct, bat_mv = parse_181a_telemetry(raw)
-        info = EpdDeviceInfo(
+        incoming = EpdDeviceInfo(
             name=name,
             address=dev.address,
             mac=mac,
@@ -435,9 +451,106 @@ async def _scan_raw(timeout: float = 6.0):
             battery_pct=bat_pct,
             battery_mv=bat_mv,
         )
-        results.append((info, dev))
+        prev = seen[dev.address][0] if dev.address in seen else None
+        seen[dev.address] = (merge_device_info(prev, incoming), dev)
+
+    async with BleakScanner(detection_callback=on_detect):
+        await asyncio.sleep(timeout)
+
+    results = list(seen.values())
     results.sort(key=lambda item: (item[0].mac or item[0].address))
     return results
+
+
+async def find_target_device(
+    address: Optional[str] = None,
+    *,
+    timeout: float = 12.0,
+    require_telemetry: bool = True,
+) -> Tuple[EpdDeviceInfo, Any]:
+    """Scan once with packet merging and early exit once the target screen is ready.
+
+    - When `address` is given: returns as soon as the matching screen has been observed
+      (and carries 181A battery telemetry when `require_telemetry=True`), typically 0.5-2.5s,
+      while tolerating up to `timeout` seconds for deep-sleep adv delays.
+    - When `address` is omitted: waits at least `min(timeout, 4.0)s` so nearby duplicate
+      screens are still detected and rejected safely by `select_device()`.
+    """
+    from bleak import BleakScanner
+
+    target = (address or "").strip()
+    seen: dict[str, Tuple[EpdDeviceInfo, Any]] = {}
+    ready = asyncio.Event()
+    t0 = time.monotonic()
+    min_open_scan = 0.0 if target else min(timeout, 4.0)
+
+    def _is_ready() -> bool:
+        if target:
+            for info, _ in seen.values():
+                if matches_target(info, target) and (
+                    not require_telemetry or info.battery_pct is not None
+                ):
+                    return True
+            return False
+        if not seen or (time.monotonic() - t0) < min_open_scan:
+            return False
+        if len(seen) > 1:
+            return True
+        only_info = next(iter(seen.values()))[0]
+        return (not require_telemetry) or (only_info.battery_pct is not None)
+
+    def on_detect(dev, ad) -> None:
+        name = dev.name or ad.local_name or ""
+        sd = ad.service_data or {}
+        if not is_supported_epd_adv(name, sd):
+            return
+        raw = sd.get(ENV_SVC_UUID) or b""
+        mac, bat_pct, bat_mv = parse_181a_telemetry(raw)
+        incoming = EpdDeviceInfo(
+            name=name,
+            address=dev.address,
+            mac=mac,
+            rssi=getattr(ad, "rssi", None),
+            battery_pct=bat_pct,
+            battery_mv=bat_mv,
+        )
+        prev = seen[dev.address][0] if dev.address in seen else None
+        seen[dev.address] = (merge_device_info(prev, incoming), dev)
+        if _is_ready():
+            ready.set()
+
+    async with BleakScanner(detection_callback=on_detect):
+        deadline = t0 + timeout
+        while not ready.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wait_step = min(remaining, 0.5) if not target else remaining
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=wait_step)
+            except asyncio.TimeoutError:
+                if _is_ready():
+                    break
+
+    pairs = list(seen.values())
+    pairs.sort(key=lambda item: (item[0].mac or item[0].address))
+    chosen = select_device([info for info, _ in pairs], target or None)
+    dev = next(d for info, d in pairs if info.address == chosen.address)
+    return chosen, dev
+
+
+async def read_gatt_battery_pct(dev: Any, timeout: float = 15.0) -> Optional[int]:
+    """Fallback: connect and read standard BLE Battery Level (0x2A19) characteristic."""
+    from bleak import BleakClient
+
+    try:
+        async with BleakClient(dev, timeout=timeout) as client:
+            raw = await client.read_gatt_char(BAT_LEVEL_CHAR_UUID)
+            if raw:
+                return int(raw[0])
+    except Exception:
+        return None
+    return None
 
 
 async def scan_devices(timeout: float = 6.0) -> List[EpdDeviceInfo]:
@@ -447,17 +560,25 @@ async def scan_devices(timeout: float = 6.0) -> List[EpdDeviceInfo]:
 
 
 async def read_battery(
-    address: Optional[str] = None, timeout: float = 6.0
+    address: Optional[str] = None,
+    timeout: float = 12.0,
+    *,
+    gatt_fallback: bool = True,
 ) -> Tuple[Optional[int], Optional[int]]:
-    """Read live (battery_pct, battery_mv) from a screen's 181A BLE advertisement."""
-    devices = await scan_devices(timeout=timeout)
-    if not devices:
-        return None, None
+    """Read live (battery_pct, battery_mv) via 181A advertisement with GATT 0x2A19 fallback."""
     try:
-        chosen = select_device(devices, address)
+        chosen, dev = await find_target_device(
+            address, timeout=timeout, require_telemetry=True
+        )
     except RuntimeError:
         return None, None
-    return chosen.battery_pct, chosen.battery_mv
+    if chosen.battery_pct is not None:
+        return chosen.battery_pct, chosen.battery_mv
+    if gatt_fallback:
+        pct = await read_gatt_battery_pct(dev)
+        if pct is not None:
+            return pct, None
+    return None, None
 
 
 # Backwards-compatible alias for legacy callers
@@ -471,7 +592,8 @@ async def push_planes(
     init_mode: int = 0,
     fast: bool = True,
     wait_done: bool = False,
-    timeout: float = 10.0,
+    timeout: float = 12.0,
+    resolved: Optional[Tuple[EpdDeviceInfo, Any]] = None,
 ) -> PushResult:
     """Stream raw 48,000B BW + 48,000B RED planes to the target 7.5" EPD over BLE v2."""
     from bleak import BleakClient
@@ -490,11 +612,13 @@ async def push_planes(
         f"RED: {PLANE_BYTES}B -> {red_wire}B ({len(red_pkts)} pkts)"
     )
 
-    print('[ble] Scanning for 7.5" EPD...')
-    pairs = await _scan_raw(timeout=timeout)
-    infos = [info for info, _ in pairs]
-    chosen_info = select_device(infos, address)
-    dev = next(d for info, d in pairs if info.address == chosen_info.address)
+    if resolved is not None:
+        chosen_info, dev = resolved
+    else:
+        print('[ble] Scanning for 7.5" EPD...')
+        chosen_info, dev = await find_target_device(
+            address, timeout=timeout, require_telemetry=False
+        )
     print(f"[ble] Target: {chosen_info.label()} -> connecting...")
 
     t0 = time.monotonic()
